@@ -281,6 +281,22 @@ class PackConfig(BaseModel):
         default=False,
         description="Include log files in archive",
     )
+    votu_label_style: Literal["full_id", "suffix_species"] = Field(
+        default="full_id",
+        description=(
+            "Label style for vOTUs in figures. "
+            "'full_id' uses the full vOTU ID; "
+            "'suffix_species' uses the numeric suffix (e.g. '42' from 'vOTU_42') "
+            "plus the species name from taxonomy."
+        ),
+    )
+    heatmap_cohort_strips: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Cohort columns (from sample_groups.tsv) to render as colour strips "
+            "along the top of the heatmap figure. Leave empty to omit strips."
+        ),
+    )
 
 
 class RuntimeConfig(BaseModel):
@@ -450,6 +466,8 @@ pack:
   formats: ["tar.gz"]
   include_figures: true
   include_logs: false
+  votu_label_style: "full_id"          # "full_id" | "suffix_species" (numeric suffix + species name)
+  heatmap_cohort_strips: []            # cohort columns to show as colour strips on heatmap, e.g. ["group"]
 
 # --- Runtime ---
 runtime:

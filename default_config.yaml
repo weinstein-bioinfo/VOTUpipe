@@ -98,6 +98,8 @@ pack:
   formats: ["tar.gz"]
   include_figures: true
   include_logs: false
+  votu_label_style: "full_id"          # "full_id" | "suffix_species" (numeric suffix + species name)
+  heatmap_cohort_strips: []            # cohort columns to show as colour strips on heatmap, e.g. ["group"]
 
 # --- Runtime ---
 runtime:

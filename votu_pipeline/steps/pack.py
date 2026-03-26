@@ -74,6 +74,7 @@ class PackagingStep(PipelineStep):
         rpkm_df = self._load_rpkm(files)
         groups = self._load_groups(files)
         tax_df = self._load_taxonomy(files)
+        sample_meta = self._load_sample_meta(files)
 
         if ann_df is None or rpkm_df is None:
             self.logger.warning("  Insufficient data for %s — skipping", prefix)
@@ -117,7 +118,7 @@ class PackagingStep(PipelineStep):
         if all_sig_ids and self.config.pack.include_figures:
             self._generate_figures(
                 contrast_sigs, ann_df, rpkm_df, groups,
-                tax_df, prefix, files,
+                tax_df, sample_meta, prefix, files,
             )
 
         # Eukaryotic virus summary
@@ -143,6 +144,15 @@ class PackagingStep(PipelineStep):
         df = pd.read_csv(files.sample_groups, sep="\t")
         return dict(zip(df["sample_id"], df["group"]))
 
+    def _load_sample_meta(self, files) -> Optional[pd.DataFrame]:
+        """Load full sample_groups.tsv indexed by sample_id."""
+        if not files.sample_groups.exists():
+            return None
+        df = pd.read_csv(files.sample_groups, sep="\t")
+        if "sample_id" not in df.columns:
+            return None
+        return df.set_index("sample_id")
+
     def _load_taxonomy(self, files) -> Optional[pd.DataFrame]:
         """Load taxonomy from Phase 1 read counts."""
         if not files.read_counts.exists():
@@ -162,7 +172,7 @@ class PackagingStep(PipelineStep):
         return df[[c for c in TAX_COLS if c in df.columns]]
 
     def _generate_figures(
-        self, contrast_sigs, ann_df, rpkm_df, groups, tax_df, prefix, files,
+        self, contrast_sigs, ann_df, rpkm_df, groups, tax_df, sample_meta, prefix, files,
     ) -> None:
         """Generate publication-ready figures."""
         try:
@@ -176,10 +186,17 @@ class PackagingStep(PipelineStep):
 
         self.logger.info("  Generating figures ...")
 
+        label_style = self.config.pack.votu_label_style
+        cohort_strips = self.config.pack.heatmap_cohort_strips
+
         _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix,
-                         files.pack_dir / "fig_effectsize.pdf")
+                         files.pack_dir / "fig_effectsize.pdf",
+                         label_style=label_style)
         _plot_heatmap(contrast_sigs, rpkm_df, groups, ann_df, tax_df, prefix,
-                      files.pack_dir / "fig_heatmap.pdf")
+                      files.pack_dir / "fig_heatmap.pdf",
+                      label_style=label_style,
+                      sample_meta=sample_meta,
+                      cohort_strips=cohort_strips)
 
     def _euk_summary(self, ann_df, rpkm_df, groups, contrast_sigs, tax_df, files):
         """Write eukaryotic virus summary."""
@@ -295,12 +312,47 @@ def _make_sig_table(
 
 
 # =============================================================================
+# Figure generation helpers
+# =============================================================================
+
+def _make_votu_labels(votu_ids, tax_df, style: str) -> dict:
+    """Return {votu_id: display_label} according to the requested style.
+
+    "full_id"        — label equals the vOTU ID as-is.
+    "suffix_species" — numeric suffix of the ID (e.g. "42" from "vOTU_42")
+                       followed by the species name from taxonomy if available.
+    """
+    labels = {}
+    for vid in votu_ids:
+        if style == "suffix_species":
+            suffix = vid.rsplit("_", 1)[-1]
+            species = ""
+            if tax_df is not None and vid in tax_df.index and "species" in tax_df.columns:
+                sp = tax_df.loc[vid, "species"]
+                if pd.notna(sp) and str(sp).strip():
+                    species = str(sp).strip()
+            labels[vid] = f"{suffix} {species}".strip() if species else suffix
+        else:
+            labels[vid] = vid
+    return labels
+
+
+# =============================================================================
 # Figure generation
 # =============================================================================
 
-def _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix, out_path):
-    """Horizontal lollipop chart of Cohen's d."""
+def _plot_effectsize(
+    contrast_sigs, ann_df, tax_df, prefix, out_path, *, label_style: str = "full_id",
+):
+    """Horizontal lollipop chart of Cohen's d.
+
+    Markers:
+      ● circle  — significant by Wilcoxon only
+      ◆ diamond — significant by Fisher only
+      ★ star    — significant by both tests
+    """
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     frames = []
     for contrast_name, sig_df in contrast_sigs.items():
@@ -320,6 +372,9 @@ def _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix, out_path):
     plot_df = pd.DataFrame(frames)
     plot_df["abs_d"] = plot_df["Cohen_d"].abs()
 
+    all_vids = plot_df["votu_id"].unique()
+    label_map = _make_votu_labels(all_vids, tax_df, label_style)
+
     active = sorted(plot_df["contrast"].unique())
     n_ax = len(active)
     if n_ax == 0:
@@ -327,7 +382,7 @@ def _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix, out_path):
 
     fig, axes = plt.subplots(
         1, n_ax,
-        figsize=(4.5 * n_ax, max(3, plot_df["votu_id"].nunique() * 0.38)),
+        figsize=(4.5 * n_ax, max(3, len(all_vids) * 0.38)),
         sharey=False,
     )
     if n_ax == 1:
@@ -354,10 +409,24 @@ def _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix, out_path):
 
         ax.axvline(0, color="black", lw=0.8, ls="--", alpha=0.4)
         ax.set_yticks(range(len(grp)))
-        ax.set_yticklabels(grp["votu_id"], fontsize=7)
+        ax.set_yticklabels([label_map.get(v, v) for v in grp["votu_id"]], fontsize=7)
         ax.set_xlabel("Cohen's d", fontsize=9)
         ax.set_title(contrast_name.replace("_", " "), fontsize=10, fontweight="bold")
         ax.spines[["top", "right"]].set_visible(False)
+
+    # Shared legend on the rightmost axis
+    legend_elements = [
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#1f77b4",
+               markersize=8, label="Wilcoxon only"),
+        Line2D([0], [0], marker="D", color="w", markerfacecolor="#ff7f0e",
+               markersize=7, label="Fisher only"),
+        Line2D([0], [0], marker="*", color="w", markerfacecolor="#2ca02c",
+               markersize=11, label="Wilcoxon + Fisher"),
+    ]
+    axes[-1].legend(
+        handles=legend_elements, loc="lower right", fontsize=7,
+        framealpha=0.8, title="Significance", title_fontsize=7,
+    )
 
     fig.suptitle(f"Effect sizes — {prefix}", fontsize=11, fontweight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.96])
@@ -365,11 +434,17 @@ def _plot_effectsize(contrast_sigs, ann_df, tax_df, prefix, out_path):
     plt.close(fig)
 
 
-def _plot_heatmap(contrast_sigs, rpkm_df, groups, ann_df, tax_df, prefix, out_path):
-    """Log10-RPKM heatmap for significant vOTUs."""
+def _plot_heatmap(
+    contrast_sigs, rpkm_df, groups, ann_df, tax_df, prefix, out_path,
+    *, label_style: str = "full_id",
+    sample_meta=None,
+    cohort_strips: Optional[List[str]] = None,
+):
+    """Log10-RPKM heatmap for significant vOTUs, with optional cohort colour strips."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.patches as mpatches
     import seaborn as sns
 
     EPSILON = 1e-4
@@ -387,14 +462,42 @@ def _plot_heatmap(contrast_sigs, rpkm_df, groups, ann_df, tax_df, prefix, out_pa
     samples = [s for s in sub.columns if s in groups]
     sub = sub[samples]
 
+    label_map = _make_votu_labels(vids, tax_df, label_style)
+    row_labels = [label_map.get(v, v) for v in vids]
+
     log_sub = np.log10(sub.values + EPSILON)
+    plot_data = pd.DataFrame(log_sub, index=row_labels, columns=samples)
+
+    # --- Build cohort colour strips ---
+    col_colors = None
+    strip_legends: List[mpatches.Patch] = []
+    if cohort_strips and sample_meta is not None:
+        palette_cycle = ["tab10", "Set2", "Set3"]
+        strip_frames = {}
+        for strip_idx, col in enumerate(cohort_strips):
+            if col not in sample_meta.columns:
+                continue
+            vals = sample_meta.loc[sample_meta.index.isin(samples), col]
+            unique_vals = sorted(vals.dropna().unique())
+            pal_name = palette_cycle[strip_idx % len(palette_cycle)]
+            colors = sns.color_palette(pal_name, len(unique_vals))
+            val_to_color = dict(zip(unique_vals, colors))
+            strip_frames[col] = vals.reindex(samples).map(
+                lambda v, vtc=val_to_color: vtc.get(v, "#cccccc")
+            )
+            for val, color in val_to_color.items():
+                strip_legends.append(
+                    mpatches.Patch(color=color, label=f"{col}: {val}")
+                )
+        if strip_frames:
+            col_colors = pd.DataFrame(strip_frames, index=samples)
 
     fw = min(22, max(10, len(samples) * 0.075))
     fh = max(4, len(vids) * 0.42)
 
     try:
         cg = sns.clustermap(
-            pd.DataFrame(log_sub, index=vids, columns=samples),
+            plot_data,
             col_cluster=False,
             row_cluster=(len(vids) > 1),
             cmap="RdYlBu_r",
@@ -402,7 +505,19 @@ def _plot_heatmap(contrast_sigs, rpkm_df, groups, ann_df, tax_df, prefix, out_pa
             xticklabels=False,
             yticklabels=True,
             linewidths=0,
+            col_colors=col_colors,
         )
+        if strip_legends:
+            cg.ax_heatmap.legend(
+                handles=strip_legends,
+                loc="upper left",
+                bbox_to_anchor=(1.02, 1),
+                borderaxespad=0,
+                fontsize=7,
+                title="Cohort",
+                title_fontsize=7,
+                framealpha=0.8,
+            )
         cg.figure.suptitle(
             f"Significant vOTUs — {prefix}", y=1.01, fontsize=11, fontweight="bold",
         )
